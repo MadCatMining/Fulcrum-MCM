@@ -1,6 +1,6 @@
-% FULCRUM(1) Version 1.3.0 | Fulcrum Manual
+% FULCRUM(1) Version 1.3.1 | Fulcrum Manual
 % Fulcrum is written by Calin Culianu (cculianu)
-% November 28, 2026
+% December 04, 2026
 
 # NAME
 

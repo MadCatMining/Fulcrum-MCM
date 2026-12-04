@@ -108,7 +108,12 @@ struct CoinConfig {
     bool initialHasDSProofRPC = false;    ///< initial state before runtime probing
     bool initialHasSubmitPackageRPC = false;
     bool sendRawTxRequiresMaxBurnAmount = false; ///< Core ≥ 0.25.0 — gated on runtime version too
+    /// Daemon is known to lack `getzmqnotifications` (added in Bitcoin Core 0.16): skip the startup probe. Matters
+    /// for old daemons that close the RPC connection after an error reply (e.g. UNO 0.11 sends "Connection: close"
+    /// with every 404/500), where each failed probe would cost a dropped connection.
     bool lacksGetZmqNotifications = false;
+    /// Daemon is known to lack `uptime` (added in Bitcoin Core 0.15): skip the probe and ping with `help help`.
+    bool lacksUptimeRpc = false;
     /// Pre-0.9-era daemon RPC (Novacoin 0.5.x): no getnetworkinfo / getblockchaininfo / getblockheader /
     /// getmempoolinfo / estimatefee, `getblock` is JSON-only and `getrawmempool` takes no args. When set:
     /// coin detection falls back to `getinfo` (its "version" string stands in for the subversion, so put

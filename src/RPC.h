@@ -613,6 +613,12 @@ namespace RPC {
         QByteArray wrapForSend(QByteArray &&) override;
         void on_disconnected() override;
 
+        /// Set when a response from the peer carried a "Connection: close" header, i.e. the peer said it will close
+        /// the connection after that response. Subclasses use it to tell an announced close from a real failure, and
+        /// should clear it when (re)connected.
+        bool peerAnnouncedClose = false;
+        bool isExpectedRemoteClose() const override { return peerAnnouncedClose; }
+
     private:
         /// These end up verbatim in the HTTP/1.1 POST header.
         struct {

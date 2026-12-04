@@ -297,8 +297,13 @@ void AbstractConnection::do_ping()
 
 void AbstractConnection::on_error(QAbstractSocket::SocketError err)
 {
-    Warning() << prettyName() << ": error " << err << " (" << (lastSocketError = (socket ? socket->errorString() : "(null)")) << ")";
-    ++nSocketErrors;
+    if (err == QAbstractSocket::RemoteHostClosedError && isExpectedRemoteClose()) {
+        // the peer said it would close after its last reply, and did: not an error
+        DebugM(prettyName(), ": peer closed the connection, as announced");
+    } else {
+        Warning() << prettyName() << ": error " << err << " (" << (lastSocketError = (socket ? socket->errorString() : "(null)")) << ")";
+        ++nSocketErrors;
+    }
     do_disconnect();
 }
 

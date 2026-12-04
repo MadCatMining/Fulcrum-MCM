@@ -28,6 +28,7 @@
 #include <QHash>
 #include <QHostAddress>
 #include <QMultiHash>
+#include <QSet>
 #include <QVariantMap>
 
 #include <atomic>
@@ -195,10 +196,22 @@ private:
     BitcoinDInfo bitcoinDInfo;     ///< guarded by bitcoinDInfoLock
 
     void refreshBitcoinDNetworkInfo(); ///< whenever bitcoind comes back alive, this is invoked to update the bitcoinDInfo struct
-    /// Fallback for pre-0.9-era daemons (Novacoin 0.5.x) lacking `getnetworkinfo`: synthesizes the network info from `getinfo`
-    void refreshBitcoinDNetworkInfoLegacy();
+    /// Fallback for pre-0.9-era daemons (Novacoin 0.5.x) lacking `getnetworkinfo`: synthesizes the network info from `getinfo`.
+    /// `getnetworkinfoSkipped` is true when we went straight here because `getnetworkinfo` was remembered as missing;
+    /// if `getinfo` then turns out to be missing too, the daemon was replaced, so we forget that and try again.
+    void refreshBitcoinDNetworkInfoLegacy(bool getnetworkinfoSkipped = false);
     /// Common handler for the (possibly synthesized) `getnetworkinfo` result: updates bitcoinDInfo, detects the coin, etc.
     void processNetworkInfo(const QVariantMap &networkInfo);
+
+    /// RPC methods the daemon answered with "Method not found" (-32601). They are not probed again on reconnect, since
+    /// old daemons (UNO 0.11, NVC 0.5.x) close the connection after every error reply, and re-probing on every
+    /// reconnect could keep knocking the connections down. Forgotten when the daemon's subversion changes.
+    /// Only accessed in this object's thread.
+    QSet<QString> knownMissingMethods;
+    QString knownMissingSubversion; ///< the subversion `knownMissingMethods` applies to
+    bool isKnownMissingMethod(const QString &method) const { return knownMissingMethods.contains(method); }
+    /// If `msg` is a "Method not found" error, remember `method` as missing. Returns true if it was.
+    bool noteIfMethodMissing(const QString &method, const RPC::Message &msg);
 
     mutable std::shared_mutex bitcoinDGenesisHashLock;
     /// When we first (re)connect to bitcoind, we query this info to make sure it's still sane.
@@ -326,6 +339,10 @@ private:
     std::atomic_bool badAuth = false, needAuth = true;
     bool fastPing = false;
     bool inBlockDownload = false;
+    /// When bitcoind closes the connection right after a reply that carried "Connection: close" (old daemons do this
+    /// after every error reply), we reconnect at once instead of waiting 5 seconds, at most once per this interval.
+    static constexpr qint64 kFastReconnectMinIntervalMS = 1000;
+    qint64 lastFastReconnect = -kFastReconnectMinIntervalMS; ///< Util::getTime() starts near 0 at app start
 };
 
 

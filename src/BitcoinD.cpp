@@ -173,6 +173,11 @@ auto BitcoinDMgr::stats() const -> Stats
     m["request context table size"] = reqContextTable.size();
     m["request zombie count"] = requestZombieCtr;
     m["request timeout count"] = requestTimeoutCtr;
+    {
+        QStringList missing(knownMissingMethods.begin(), knownMissingMethods.end());
+        missing.sort();
+        m["known missing rpc methods"] = missing;
+    }
     m["activeTimers"] = activeTimerMapForStats();
 
     // "bitcoind info"
@@ -261,14 +266,31 @@ namespace {
     }
 }
 
+bool BitcoinDMgr::noteIfMethodMissing(const QString &method, const RPC::Message &msg)
+{
+    if (msg.errorCode() != RPC::ErrorCodes::Code_MethodNotFound)
+        return false;
+    if (!knownMissingMethods.contains(method)) {
+        DebugM("bitcoind lacks RPC method \"", method, "\"; will not probe for it again");
+        knownMissingMethods.insert(method);
+    }
+    return true;
+}
+
 void BitcoinDMgr::refreshBitcoinDNetworkInfo()
 {
-    submitRequest(this, newId(), "getnetworkinfo", QVariantList{},
+    static const QString kMethod = QStringLiteral("getnetworkinfo");
+    if (isKnownMissingMethod(kMethod)) {
+        // Already know this daemon lacks it; don't spend a request (and, on old daemons, a connection) finding out again.
+        refreshBitcoinDNetworkInfoLegacy(true);
+        return;
+    }
+    submitRequest(this, newId(), kMethod, QVariantList{},
         // success
         [this](const RPC::Message & reply) { processNetworkInfo(reply.result().toMap()); },
         // error
         [this](const RPC::Message &msg) {
-            if (msg.errorCode() == RPC::ErrorCodes::Code_MethodNotFound) {
+            if (noteIfMethodMissing(kMethod, msg)) {
                 // Pre-0.9-era daemon (e.g. Novacoin 0.5.x): no getnetworkinfo -> fall back to getinfo
                 DebugM("bitcoind lacks getnetworkinfo, falling back to getinfo");
                 refreshBitcoinDNetworkInfoLegacy();
@@ -281,7 +303,7 @@ void BitcoinDMgr::refreshBitcoinDNetworkInfo()
     );
 }
 
-void BitcoinDMgr::refreshBitcoinDNetworkInfoLegacy()
+void BitcoinDMgr::refreshBitcoinDNetworkInfoLegacy(const bool getnetworkinfoSkipped)
 {
     submitRequest(this, newId(), "getinfo", QVariantList{},
         // success
@@ -298,7 +320,16 @@ void BitcoinDMgr::refreshBitcoinDNetworkInfoLegacy()
             processNetworkInfo(ni);
         },
         // error
-        [](const RPC::Message &msg) {
+        [this, getnetworkinfoSkipped](const RPC::Message &msg) {
+            if (getnetworkinfoSkipped && msg.errorCode() == RPC::ErrorCodes::Code_MethodNotFound) {
+                // We skipped getnetworkinfo because an earlier daemon lacked it, but this one lacks getinfo instead:
+                // the daemon was replaced. Forget what we remembered and start over with getnetworkinfo.
+                Log() << "bitcoind lacks getinfo; the daemon appears to have changed, re-probing its RPC methods";
+                knownMissingMethods.clear();
+                knownMissingSubversion.clear();
+                refreshBitcoinDNetworkInfo();
+                return;
+            }
             Error() << "getinfo error, code: " << msg.errorCode() << ", error: " << msg.errorMessage();
         },
         // failure
@@ -310,6 +341,21 @@ void BitcoinDMgr::processNetworkInfo(const QVariantMap &networkInfo)
 {
     BitcoinDVersionParseResult res;
     bool lacksGetZmqNotifications{};
+    // Coin selection is driven by the central CoinConfig registry (CoinConfig.cpp): the first registered coin
+    // whose `subversionPrefixes` matches the subversion wins. We default to BCH when nothing matches,
+    // preserving the historical "if unknown, treat as BCH (non-segwit, with CashTokens)" behaviour.
+    const QString subversion = networkInfo.value("subversion", "").toString();
+    const BTC::CoinConfig *const cc = BTC::GetCoinConfigBySubversion(subversion);
+    const BTC::Coin coin = cc ? cc->coin : BTC::Coin::BCH;
+    // Methods remembered as missing belong to the daemon that said so. If the daemon changed, forget them. (The
+    // first time through, knownMissingSubversion is empty and a "getnetworkinfo" noted just now must be kept.)
+    if (knownMissingSubversion != subversion) {
+        if (!knownMissingSubversion.isEmpty() && !knownMissingMethods.isEmpty()) {
+            DebugM("bitcoind subversion changed, forgetting remembered missing RPC methods");
+            knownMissingMethods.clear();
+        }
+        knownMissingSubversion = subversion;
+    }
     {
         // --- EXCLUSIVE-LOCKED SCOPE below this line ---
         std::unique_lock g(bitcoinDInfoLock);
@@ -354,7 +400,10 @@ void BitcoinDMgr::processNetworkInfo(const QVariantMap &networkInfo)
         // Implementations known to lack `getzmqnotifications`:
         // - bchd (all versions)
         // - BU before version 1.9.1.0
-        rsi.lacksGetZmqNotifications = lacksGetZmqNotifications = res.isBchd || (res.isBU && res.version < Version{1, 9, 1});
+        // - coins whose CoinConfig says so (old daemons), and any daemon that already told us it lacks it
+        rsi.lacksGetZmqNotifications = lacksGetZmqNotifications = res.isBchd || (res.isBU && res.version < Version{1, 9, 1})
+                                                                   || (cc && cc->lacksGetZmqNotifications)
+                                                                   || isKnownMissingMethod("getzmqnotifications");
         // clear hasDSProofRPC until proven to have it via a query
         rsi.hasDSProofRPC = false;
         // Bitcoin Core 25.0+ requires specifying `maxburnamount` in the `sendrawtransaction` RPC
@@ -371,12 +420,6 @@ void BitcoinDMgr::processNetworkInfo(const QVariantMap &networkInfo)
                          " an abundance of caution. Consider upgrading your full node to either Bitcoin Core or"
                          " Bitcoin Knots version 28.0.0 or above.";
     } // end lock scope
-    // Coin selection is driven by the central CoinConfig registry (CoinConfig.cpp): the first registered coin
-    // whose `subversionPrefixes` matches `bitcoinDInfo.subversion` wins. We default to BCH when nothing
-    // matches — preserving the historical "if unknown, treat as BCH (non-segwit, with CashTokens)" behaviour.
-    BTC::Coin coin = BTC::Coin::BCH;
-    if (const auto *cc = BTC::GetCoinConfigBySubversion(bitcoinDInfo.subversion))
-        coin = cc->coin;
     emit coinDetected(coin);
     // next, be sure to set up the ping time appropriately for bchd vs bitcoind
     resetPingTimers(int(res.isBchd ? PingTimes::BCHD : PingTimes::Normal));
@@ -391,10 +434,15 @@ void BitcoinDMgr::processNetworkInfo(const QVariantMap &networkInfo)
             refreshBitcoinDZmqNotifications(); // query since we think bitcoind maybe has the RPC method
     }
     // also see about refreshing whether remote bitcoind has dsproof rpc, but don't query for versions we know don't have it.
-    if (!res.definitelyLacksDSProofRPC())
+    // Double-spend proofs are a BCH-only feature, so only BCH (incl. unrecognized daemons, which we treat as BCH) is probed.
+    if (coin == BTC::Coin::BCH && !res.definitelyLacksDSProofRPC() && !isKnownMissingMethod("getdsprooflist"))
         probeBitcoinDHasDSProofRPC();
     // determine if we can use the "fast" ping method, "uptime", or whether we fall back to "help help"
-    probeBitcoinDHasUptimeRPC();
+    if ((cc && cc->lacksUptimeRpc) || isKnownMissingMethod("uptime")) {
+        DebugM("remote bitcoind lacks RPC method: uptime");
+        emit detectedFastPingMethod(false);
+    } else
+        probeBitcoinDHasUptimeRPC();
 }
 
 void BitcoinDMgr::resetPingTimers(int timeout_ms)
@@ -528,6 +576,7 @@ void BitcoinDMgr::refreshBitcoinDZmqNotifications()
         // error
         [this](const RPC::Message &msg) {
             // TODO: offer up a conf file and/or CLI arg to suppress this warning and/or probing?
+            noteIfMethodMissing("getzmqnotifications", msg);
             Warning() << "getzmqnotifications query to bitcoind failed, code: " << msg.errorCode() << ", error: "
                       << msg.errorMessage();
             setZmqNotifications({}); // clear current, if any
@@ -556,7 +605,8 @@ void BitcoinDMgr::probeBitcoinDHasDSProofRPC()
             }
         },
         // error -- probe basically returned a negative result (error details will be automatically logged to debug log)
-        [this](const RPC::Message &) {
+        [this](const RPC::Message &msg) {
+            noteIfMethodMissing("getdsprooflist", msg);
             Debug() << "getdsprooflist: remote bitcoind lacks the RPC";
             setHasDSProofRPC(false);
         },
@@ -577,7 +627,8 @@ void BitcoinDMgr::probeBitcoinDHasUptimeRPC()
             emit detectedFastPingMethod(true);
         },
         // error -- probe basically returned a negative result (error details will be automatically logged to debug log)
-        [this](const RPC::Message &) {
+        [this](const RPC::Message &msg) {
+            noteIfMethodMissing("uptime", msg);
             Debug() << "uptime: remote bitcoind lacks the RPC";
             emit detectedFastPingMethod(false);
         },
@@ -986,7 +1037,21 @@ void BitcoinD::on_started()
                 return false; // kill timer
             });
         };
-        conns += connect(this, &BitcoinD::lostConnection, this, [SetTimer]{
+        conns += connect(this, &BitcoinD::lostConnection, this, [SetTimer, this]{
+            if (peerAnnouncedClose && !badAuth) {
+                // bitcoind told us it would close after its reply (old daemons do this after every error reply, e.g.
+                // UNO 0.11 on any 404/500). Not an outage: reconnect at once, so that we are normally back before
+                // BitcoinDMgr decides all connections are lost. Rate-limited, with the 5 s timer as a fallback.
+                peerAnnouncedClose = false;
+                if (const auto now = Util::getTime(); now - lastFastReconnect >= kFastReconnectMinIntervalMS) {
+                    lastFastReconnect = now;
+                    DebugM(prettyName(), ": bitcoind closed the connection as announced (\"Connection: close\"), reconnecting now");
+                    // deferred: we are inside the socket's disconnected signal, and reconnect() deletes the socket
+                    callOnTimerSoonNoRepeat(0, "fastReconnect", [this]{ if (!isGood()) reconnect(); }, true);
+                    SetTimer();
+                    return;
+                }
+            }
             Log() << "Lost connection to bitcoind, will retry every 5 seconds ...";
             SetTimer();
         });
@@ -1048,6 +1113,7 @@ void BitcoinD::on_connected()
     lastSocketError.clear();
     badAuth = false;
     needAuth = true;
+    peerAnnouncedClose = false;
     fastPing = false; // reset since we don't know if fast is supported
     emit connected(this);
     // note that the 'authenticated' signal is only emitted after good auth is confirmed via the reply from the do_ping below

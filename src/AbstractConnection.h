@@ -128,6 +128,10 @@ protected:
     /// does a socket->abort, sets status. Chain to this if you want on override. Named this way so as not to clash with QObject::disconnect
     virtual void do_disconnect(bool graceful = false);
 
+    /// Return true if the peer told us it would close the connection (e.g. HTTP "Connection: close"), so that its
+    /// closing is logged at debug level rather than as a socket error. Default: false.
+    virtual bool isExpectedRemoteClose() const { return false; }
+
     static constexpr auto pingTimer = "+Ping Timer";  ///< this is the internal pingTimer which calls do_ping() periodically.
 
 private slots:

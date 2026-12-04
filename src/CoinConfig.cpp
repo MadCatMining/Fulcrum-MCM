@@ -109,6 +109,8 @@ CoinConfig makeDIMI() {
     c.blockIdAlgo = PoWHashAlgo::Tribus;
     c.getRawTxVerboseAsInt = true;    // Bitcoin Core 0.13 quirk
     c.estimateFee = EstimateFeeStyle::LegacyOneArg;
+    c.lacksGetZmqNotifications = true; // Core 0.13 base: getzmqnotifications came in 0.16
+    c.lacksUptimeRpc = true;           // ... and uptime in 0.15
     c.peerResourcePath = QString(); // empty -> peering disabled
     return c;
 }
@@ -240,6 +242,8 @@ CoinConfig makeUNO() {
     c.blockIdAlgo = PoWHashAlgo::SHA256d;
     c.getRawTxVerboseAsInt = true;                // old (0.11.x) daemon: numeric verbose arg
     c.estimateFee = EstimateFeeStyle::LegacyOneArg;
+    c.lacksGetZmqNotifications = true;            // 0.11 base lacks getzmqnotifications and uptime, and the daemon
+    c.lacksUptimeRpc = true;                      // closes the RPC connection after every error reply
     c.peerResourcePath = QString();               // empty -> peering disabled
     return c;
 }
@@ -270,6 +274,8 @@ CoinConfig makeNVC() {
     c.getRawTxVerboseAsInt = true;                // getrawtransaction <txid> [verbose=int]
     c.estimateFee = EstimateFeeStyle::LegacyOneArg;
     c.legacyRpc = true;
+    c.lacksGetZmqNotifications = true;            // 0.5.x: neither RPC exists, and the daemon closes the
+    c.lacksUptimeRpc = true;                      // connection after every error reply
     c.peerResourcePath = QString();               // empty -> peering disabled
     return c;
 }

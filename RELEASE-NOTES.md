@@ -139,6 +139,21 @@ to `HashHeaderForAlgo`, and vendor the implementation under `src/bitcoin/crypto/
 
 ## Release history
 
+### v1.3.1
+- **Fix: old daemons (UNO 0.11, NVC 0.5.x) could knock Fulcrum off its daemon connections.** These
+  daemons close the RPC connection after every error reply (`Connection: close` on 404/500). On every
+  (re)connect, Fulcrum probed for `getzmqnotifications`, `uptime` and `getdsprooflist`, which they lack,
+  so each probe cost a connection. When all connections dropped, the probes ran again after the
+  reconnect. At startup this could hold off the sync and the listeners; at runtime, any daemon hiccup
+  could set it off. Now:
+  - New `CoinConfig` flags `lacksGetZmqNotifications` (it existed but was never read) and
+    `lacksUptimeRpc` skip those probes. Set for DIMI, UNO and NVC. `getdsprooflist` is probed on BCH only.
+  - A method the daemon answers with "Method not found" is remembered and not probed again until the
+    daemon's version string changes (`getnetworkinfo` too, for legacy-RPC coins). The list appears as
+    `known missing rpc methods` in the `BitcoinDMgr` stats.
+  - When the daemon closes a connection right after a `Connection: close` reply, Fulcrum reconnects
+    at once instead of after 5 seconds (rate-limited to once a second per connection).
+
 ### v1.3.0
 - **New coin: Novacoin (NVC)**, detected from `getinfo`'s `nvc-…` version string. P2PKH `0x08`, P2SH
   `0x14`, scrypt block IDs for every block, `nTime` on every transaction, PoS block signature ignored.

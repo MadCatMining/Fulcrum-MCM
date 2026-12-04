@@ -981,6 +981,8 @@ namespace RPC {
                         } else if (name == s_connection) {
                             // we tolerate "Connection: keep-alive", for everything else warn or print a debug message
                             if (const auto lowerVal = value.toLower(); lowerVal != s_keep_alive) {
+                                if (lowerVal == s_close)
+                                    peerAnnouncedClose = true; // peer will close after this response
                                 static const auto MakeErrMsg = [](const QString & value) {
                                     return QString("Unsupported \"Connection: %1\" header field in response").arg(value);
                                 };

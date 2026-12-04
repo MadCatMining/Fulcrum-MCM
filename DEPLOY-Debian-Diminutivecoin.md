@@ -1,10 +1,10 @@
 # Deploying Fulcrum-MCM (with Diminutivecoin support) on Debian
 
-> **Version:** this guide targets **Fulcrum-MCM `v1.3.0`** (forked from upstream Fulcrum `v2.1.1`).
+> **Version:** this guide targets **Fulcrum-MCM `v1.3.1`** (forked from upstream Fulcrum `v2.1.1`).
 > The build produces a binary named **`Fulcrum-MCM`**; `./Fulcrum-MCM --version` prints
-> `Fulcrum-MCM 1.3.0` and `Forked from Fulcrum v2.1.1`.
+> `Fulcrum-MCM 1.3.1` and `Forked from Fulcrum v2.1.1`.
 
-> **Upgrading to v1.1.x – v1.3.0**
+> **Upgrading to v1.1.x – v1.3.1**
 > - **Most coins:** swap the binary and restart. The DB format is unchanged, so DIMI / IL8P / LYNX /
 >   BCH / BTC / LTC servers resume indexing where they left off.
 > - **DGC (Digitalcoin): delete the database and re-sync.** Digitalcoin left its own multi-algo
@@ -13,6 +13,8 @@
 >   point `bitcoind =` at the new daemon (default RPC port **7998**) and start it again. **Use v1.1.1
 >   or later:** v1.1.0 misread DGC transactions and stops at block 8451, and a DB created by v1.1.0
 >   must be wiped too.
+> - **Fixed in v1.3.1:** with old daemons (UNO, NVC) Fulcrum no longer loses its daemon connections
+>   at startup or after a daemon hiccup. Just swap the binary; nothing to configure.
 > - **New in v1.3.0:** Novacoin (NVC), the first coin with a legacy 0.5.x-era daemon RPC. See § 9.9.
 > - **New in v1.2.0:** Unobtanium (UNO), the first merge-mined (AuxPoW) coin. See § 9.8.
 > - **New in v1.1.0:** the Lynx multi-chain family (Alioth, Borrelly, Cassiopeia, Delphinus, Enceladus,
@@ -52,6 +54,8 @@
 > - **`txTimestampAlways`** — Peercoin/Novacoin rule: every tx carries `nTime`, in every era (NVC).
 > - **`legacyRpc`** — 0.5.x-era daemons without `getnetworkinfo` / `getblockchaininfo` /
 >   `getblockheader` / `getmempoolinfo` / `estimatefee` (NVC). See § 9.9.
+> - **`lacksGetZmqNotifications`, `lacksUptimeRpc`** — skip the startup probes for RPCs an old daemon
+>   doesn't have (DIMI, UNO, NVC). See § 9.10.
 
 > **Important — binary portability**
 > The binary compiled on this Nobara/Fedora machine was built with **gcc 15.2.1**
@@ -319,6 +323,8 @@ CoinConfig makeMyCoin() {
     // RPC quirks
     c.getRawTxVerboseAsInt  = true;     // true for any pre-0.14 Bitcoin-Core-based daemon
     c.estimateFee           = EstimateFeeStyle::LegacyOneArg;
+    c.lacksGetZmqNotifications = true;  // daemon based on Bitcoin Core < 0.16 (see § 9.10)
+    c.lacksUptimeRpc        = true;     // daemon based on Bitcoin Core < 0.15 (see § 9.10)
 
     // peer discovery & misc
     c.peerResourcePath      = QString();        // empty → peering disabled (no servers.json shipped)
@@ -569,6 +575,8 @@ CoinConfig makeUNO() {
     c.blockIdAlgo = PoWHashAlgo::SHA256d;
     c.getRawTxVerboseAsInt = true;                // old 0.11.x daemon
     c.estimateFee = EstimateFeeStyle::LegacyOneArg; // daemon has estimatefee, no estimatesmartfee
+    c.lacksGetZmqNotifications = true;            // 0.11: no getzmqnotifications, no uptime (§ 9.10)
+    c.lacksUptimeRpc = true;
     c.peerResourcePath = QString();
     return c;
 }
@@ -624,6 +632,8 @@ CoinConfig makeNVC() {
     c.blockIdAlgo = PoWHashAlgo::Scrypt;
     c.getRawTxVerboseAsInt = true;
     c.legacyRpc = true;
+    c.lacksGetZmqNotifications = true;
+    c.lacksUptimeRpc = true;
     c.peerResourcePath = QString();
     return c;
 }
@@ -640,3 +650,29 @@ CoinConfig makeNVC() {
 There is no `txindex=` option to set: Novacoin 0.5.x always keeps a full transaction index, so
 `getrawtransaction` works for any confirmed transaction. Check the build with
 `./Fulcrum-MCM --test novacoin` (only in an `ENABLE_TESTS` build).
+
+### 9.10 Old daemons that close the RPC connection after an error
+
+Older daemons close the RPC connection after **every error reply**, not only for unknown methods. They
+send `Connection: close` with it. UNO 0.11 does this on any 404 or 500, and Novacoin 0.5.x does too.
+To check a daemon, send it a request that fails and look at the reply headers:
+
+```
+curl -sv --user USER:PASS --data-binary '{"jsonrpc":"1.0","id":1,"method":"getblockhash","params":[999999999]}' \
+     http://127.0.0.1:<rpcport>/ 2>&1 | grep -i "< HTTP\|< Connection"
+```
+
+Before v1.3.1 this could knock Fulcrum off its daemon. On every (re)connect Fulcrum probes for
+`getzmqnotifications`, `uptime` and `getdsprooflist`. An old daemon has none of them, so each probe
+closed a connection, and the probes ran again on the next reconnect. Since v1.3.1:
+
+- **Per-coin flags skip the probes:** `lacksGetZmqNotifications` (Bitcoin Core < 0.16) and
+  `lacksUptimeRpc` (Core < 0.15, pings use `help help` instead). Setting them on a daemon that really
+  lacks the RPCs costs nothing. `getdsprooflist` is now probed only on BCH.
+- **Remembered results:** a method the daemon answers with "Method not found" is not probed again until
+  the daemon's version string changes. This also covers `getnetworkinfo` on legacy-RPC coins. The list
+  shows up as `known missing rpc methods` under `BitcoinDMgr` on the stats page (`stats =` in the config).
+- **Immediate reconnect:** when the daemon closes a connection right after announcing it with
+  `Connection: close`, Fulcrum reconnects at once instead of after 5 seconds (at most once a second per
+  connection). Other requests in flight on that connection still fail and the client sees an error,
+  but the server no longer stalls.
