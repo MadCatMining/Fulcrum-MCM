@@ -1,10 +1,10 @@
 # Deploying Fulcrum-MCM (with Diminutivecoin support) on Debian
 
-> **Version:** this guide targets **Fulcrum-MCM `v1.3.1`** (forked from upstream Fulcrum `v2.1.1`).
+> **Version:** this guide targets **Fulcrum-MCM `v1.3.2`** (forked from upstream Fulcrum `v2.1.1`).
 > The build produces a binary named **`Fulcrum-MCM`**; `./Fulcrum-MCM --version` prints
-> `Fulcrum-MCM 1.3.1` and `Forked from Fulcrum v2.1.1`.
+> `Fulcrum-MCM 1.3.2` and `Forked from Fulcrum v2.1.1`.
 
-> **Upgrading to v1.1.x – v1.3.1**
+> **Upgrading to v1.1.x – v1.3.2**
 > - **Most coins:** swap the binary and restart. The DB format is unchanged, so DIMI / IL8P / LYNX /
 >   BCH / BTC / LTC servers resume indexing where they left off.
 > - **DGC (Digitalcoin): delete the database and re-sync.** Digitalcoin left its own multi-algo
@@ -13,6 +13,8 @@
 >   point `bitcoind =` at the new daemon (default RPC port **7998**) and start it again. **Use v1.1.1
 >   or later:** v1.1.0 misread DGC transactions and stops at block 8451, and a DB created by v1.1.0
 >   must be wiped too.
+> - **Fixed in v1.3.2:** a reorg deeper than `max_reorg` no longer destroys the database ("Failed to
+>   rewind … delete the datadir"). Fulcrum now finds the fork point first and waits instead. See § 9.11.
 > - **Fixed in v1.3.1:** with old daemons (UNO, NVC) Fulcrum no longer loses its daemon connections
 >   at startup or after a daemon hiccup. Just swap the binary; nothing to configure.
 > - **New in v1.3.0:** Novacoin (NVC), the first coin with a legacy 0.5.x-era daemon RPC. See § 9.9.
@@ -176,6 +178,10 @@ peering = false
 
 # Optional admin RPC (local only) for `FulcrumAdmin` tooling:
 # admin = 127.0.0.1:8000
+
+# How many blocks of undo data to keep for chain reorgs (default 100, the minimum).
+# Worth raising on small or slow chains; see § 9.11:
+# max_reorg = 1000
 ```
 
 ```bash
@@ -676,3 +682,29 @@ closed a connection, and the probes ran again on the next reconnect. Since v1.3.
   `Connection: close`, Fulcrum reconnects at once instead of after 5 seconds (at most once a second per
   connection). Other requests in flight on that connection still fail and the client sees an error,
   but the server no longer stalls.
+
+### 9.11 Chain reorgs and `max_reorg`
+
+Fulcrum keeps undo data for the last `max_reorg` blocks (default **100**, the minimum; maximum 500,000).
+It is the equivalent of ElectrumX's `REORG_LIMIT`, set per server in `fulcrum.conf`. It only costs a little
+disk space: on these low-traffic chains, 1000 blocks of undo data is a few MB to tens of MB, far cheaper
+than a full resync. Raising it takes effect for new blocks only; lowering it is safe (the extra entries are
+deleted at startup). Check it with `-d`: the log shows `config: max_reorg = …`.
+
+**Since v1.3.2**, when the daemon's chain stops matching Fulcrum's, Fulcrum first finds the **fork point**
+(comparing its block hashes with the daemon's `getblockhash`, a binary search of about 10 RPCs) and only
+then decides:
+
+| Situation | What Fulcrum does |
+|---|---|
+| Fork within `max_reorg` (a normal reorg) | Rewinds straight to the fork point, then syncs the daemon's chain. Log: `Reorg: our chain and bitcoind's split after height N; rewinding K blocks` |
+| Daemon's tip is a block Fulcrum already has (daemon restarted, rolled back, reindexing) | Does **not** rewind. Keeps serving and waits for the daemon to catch up. Log: `… it is behind on the same chain. Not rewinding` |
+| Fork deeper than `max_reorg` | Does **not** touch the database, does **not** exit. Keeps serving the existing data and re-checks every 10 s. Log: `Reorg too deep: … NOT rewinding` (repeated at most once a minute) |
+
+In the last case: if the daemon returns to Fulcrum's chain, syncing resumes by itself. If the daemon's
+new chain is the right one, stop Fulcrum, delete the datadir, resync, and raise `max_reorg`.
+
+Before v1.3.2, Fulcrum rewound one block at a time until the chains matched. A daemon that was only behind
+was rewound needlessly, and a reorg deeper than `max_reorg` ran out of undo data part-way and exited with
+`Failed to rewind … The database is now likely in an inconsistent state. To recover, you will need to
+delete the datadir and do a full resynch.`

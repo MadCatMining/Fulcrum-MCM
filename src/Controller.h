@@ -203,7 +203,21 @@ private:
     bool process_VerifyAndAddBlock(PreProcessedBlockPtr); ///< helper called from within DownloadingBlocks state -- makes sure block is sane and adds it to db
     void process_PrintProgress(const QString &verb, unsigned height, size_t nTx, size_t nIns, size_t nOuts, size_t nSH,
                                size_t rawBlockSizeBytes, bool showRateBytes, std::optional<double> pctOverride = std::nullopt);
-    void process_DoUndoAndRetry(); ///< internal -- calls storage->undoLatestBlock() and schedules a task death and retry.
+    /// internal -- bitcoind's chain no longer matches ours. Starts a FindForkTask to locate the fork point, without
+    /// touching the database, then calls process_OnForkFound.
+    void process_SuspectReorg(const QString &why);
+    /// internal -- acts on the fork point: rewind to it if within our undo info; wait (keep serving, poll again) if
+    /// bitcoind is just behind us on the same chain, or if the fork is deeper than we can rewind.
+    void process_OnForkFound(int forkHeight, int lowest);
+    void process_RewindStep(); ///< internal -- undoes one block per call until the fork point is reached
+    /// While waiting on a reorg outcome (bitcoind behind us, or reorg too deep) we re-check on every poll; repeat the
+    /// same message at most this often. A different outcome, or one after a successful synch, is logged right away.
+    static constexpr double kReorgLogIntervalSecs = 60.;
+    enum class ReorgWait : uint8_t { None, BitcoinDBehind, TooDeep };
+    ReorgWait lastReorgWait = ReorgWait::None; ///< the waiting outcome last logged; reset on a successful synch
+    double lastReorgLogTs = 0.;
+    /// true if `w` should be logged now (and records that it was)
+    bool shouldLogReorgWait(ReorgWait w);
     template <typename T>
     void on_putCommon(CtlTask *, const T &, int expectedState, const QString &expectedStateName); ///< internal. Called by on_putBlock and on_PutRpaIndex.
 

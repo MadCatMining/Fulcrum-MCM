@@ -119,6 +119,9 @@ public:
     inline unsigned configuredUndoDepth() const { return options->maxReorg; }
     /// True if the DB contains any undo entries for blocks
     bool hasUndo() const;
+    /// The lowest block height we hold undo info for, or nullopt if none. Rewinding to a fork point F needs undo
+    /// info for every block above F, i.e. earliestUndoHeight() <= F + 1. Thread safe.
+    std::optional<BlockHeight> earliestUndoHeight() const;
 
 
     /// Thread safe. May hit the database (or touch a cache).  Returns the header for the given height or nothing if

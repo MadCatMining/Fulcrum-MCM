@@ -3437,6 +3437,12 @@ bool Storage::hasUndo() const {
     return p->earliestUndoHeight != p->InvalidUndoHeight;
 }
 
+std::optional<BlockHeight> Storage::earliestUndoHeight() const {
+    if (const uint32_t h = p->earliestUndoHeight.load(); h != p->InvalidUndoHeight)
+        return BlockHeight(h);
+    return std::nullopt;
+}
+
 struct Storage::UTXOBatch::P {
     rocksdb::WriteBatch &batch; ///< batch writes/deletes end up in the utxoset and shunspent column families
     rocksdb::ColumnFamilyHandle &utxoset, &shunspent;

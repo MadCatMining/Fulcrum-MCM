@@ -139,6 +139,21 @@ to `HashHeaderForAlgo`, and vendor the implementation under `src/bitcoin/crypto/
 
 ## Release history
 
+### v1.3.2
+- **Fix: a reorg deeper than `max_reorg` destroyed the database.** Fulcrum rewound one block at a time
+  until its chain matched the daemon's. On a reorg deeper than its undo data (default 100 blocks) it ran
+  out part-way and exited with "Failed to rewind … delete the datadir and do a full resynch". This hit two
+  independent UNO servers at the same time on 2026-12-01. Fulcrum now finds the fork point first, by
+  comparing its block hashes with the daemon's `getblockhash` (binary search), and then:
+  - fork within `max_reorg`: rewinds straight to it and syncs the daemon's chain;
+  - daemon's tip is a block we already have (it is only behind, e.g. restarted or reindexing): no rewind,
+    keeps serving and waits for it to catch up. Previously this rewound needlessly;
+  - fork deeper than `max_reorg`: leaves the database untouched, keeps serving and re-checks every 10 s.
+    If the daemon returns to our chain, syncing resumes with no resync.
+- Tested with a synthetic chain: 5-block reorg, daemon 12 blocks behind, 153-block reorg with
+  `max_reorg = 100`, and the daemon returning to our chain. v1.3.1 reproduces the fatal error on the deep
+  reorg; v1.3.2 keeps running and recovers.
+
 ### v1.3.1
 - **Fix: old daemons (UNO 0.11, NVC 0.5.x) could knock Fulcrum off its daemon connections.** These
   daemons close the RPC connection after every error reply (`Connection: close` on 404/500). On every

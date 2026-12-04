@@ -507,6 +507,76 @@ void GetChainInfoTask::processLegacy()
     });
 }
 
+/// Finds the fork point between our chain and bitcoind's: the highest height, not above `top`, at which our block
+/// hash equals bitcoind's `getblockhash`. Heights below `lowest` are not examined, since we could not rewind that
+/// far anyway: if the chains differ even at `lowest`, forkHeight stays -1 ("too deep").
+/// Agreement is monotonic (if the chains agree at height h they agree at every height below it), so after checking
+/// both ends this is a binary search: about log2(max_reorg) RPCs.
+struct FindForkTask final : public CtlTask
+{
+    FindForkTask(Controller *ctl_, std::shared_ptr<const Storage> st, int top_, int lowest_)
+        : CtlTask(ctl_, "Task.FindFork"), storage(std::move(st)), top(top_), lowest(lowest_) {}
+    ~FindForkTask() override { stop(); } // paranoia
+    void process() override;
+
+    const std::shared_ptr<const Storage> storage;
+    const int top, lowest;
+    int forkHeight = -1; ///< result; -1 if the chains differ at every examined height
+private:
+    int lo = -1, hi = -1; ///< binary search bounds: the chains agree at `lo` and differ at `hi`
+    /// Asks bitcoind for its block hash at `height`, compares it with ours and calls `then(same)`.
+    void check(int height, std::function<void(bool)> then);
+    void bisect();
+};
+
+void FindForkTask::check(const int height, std::function<void(bool)> then)
+{
+    QString err;
+    const auto ours = storage->hashForHeight(BlockHeight(height), &err);
+    if (!ours) {
+        errorMessage = QString("No block hash in our database for height %1: %2").arg(height).arg(err);
+        Error() << errorMessage;
+        emit errored();
+        return;
+    }
+    submitRequest("getblockhash", {height}, [this, ours = *ours, then = std::move(then)](const RPC::Message &resp) {
+        const auto theirs = Util::ParseHexFast(resp.result().toByteArray());
+        if (theirs.size() != HashLen) {
+            errorCode = resp.id.toInt();
+            errorMessage = "Failed to parse getblockhash response";
+            Error() << errorMessage;
+            emit errored();
+            return;
+        }
+        then(theirs == ours);
+    });
+}
+
+void FindForkTask::process()
+{
+    // Common cases first: bitcoind merely behind us on the same chain, or bitcoind agreeing with our tip.
+    check(top, [this](const bool same) {
+        if (same) { forkHeight = top; emit success(); return; }
+        if (top <= lowest) { emit success(); return; } // differs at every height we could rewind to: too deep
+        check(lowest, [this](const bool same) {
+            if (!same) { emit success(); return; } // too deep
+            lo = lowest;
+            hi = top;
+            bisect();
+        });
+    });
+}
+
+void FindForkTask::bisect()
+{
+    if (hi - lo <= 1) { forkHeight = lo; emit success(); return; }
+    const int mid = lo + (hi - lo) / 2;
+    check(mid, [this, mid](const bool same) {
+        (same ? lo : hi) = mid;
+        bisect();
+    });
+}
+
 QString ChainInfo::toString() const
 {
     QString ret;
@@ -879,11 +949,14 @@ struct Controller::StateMachine
         Retry, RetryInIBD,
         SynchMempool, SynchingMempool, SynchMempoolFinished,
         SynchDSPs, SynchingDSPs, SynchDSPsFinished, // happens after synch mempool; only reached if bitcoind has the dsproof rpc
+        // bitcoind's chain no longer matches ours: find the fork point, then rewind to it, or wait (see process_SuspectReorg)
+        FindingFork, Rewinding, BitcoinDBehind, ReorgTooDeep,
     };
     State state = Begin;
     bool suppressSaveUndo = false; ///< true if bitcoind is in IBD, in which case we don't save undo info.
     int ht = -1; ///< the latest height bitcoind told us this run
     int nHeaders = -1; ///< the number of headers our bitcoind has, in the chain we are synching
+    int rewindTarget = -1; ///< in state Rewinding: the fork point, i.e. the height to rewind our chain down to
     BTC::Net net = BTC::Net::Invalid;  ///< This gets set by calls to getblockchaininfo by parsing the "chain" in the resulting dict
 
     robin_hood::unordered_map<unsigned, VarDLTaskResult> dlResults; // mapping of height -> variant[PreProcessedBlock|RpaOnlyModeDataPtr] (we use robin_hood because it's faster for frequent updates)
@@ -904,6 +977,8 @@ struct Controller::StateMachine
                                                         "DownloadingBlocks_RPA", "FinishedDL_RPA",
                                                         "End", "Failure", "BitcoinDIsInHeaderDL", "Retry", "RetryInIBD",
                                                         "SynchMempool", "SynchingMempool", "SynchMempoolFinished",
+                                                        "SynchDSPs", "SynchingDSPs", "SynchDSPsFinished",
+                                                        "FindingFork", "Rewinding", "BitcoinDBehind", "ReorgTooDeep",
                                                         "Unknown" /* this should always be last */ };
         auto idx = qMin(size_t(state), std::size(stateStrings)-1);
         return stateStrings[idx];
@@ -1232,15 +1307,13 @@ void Controller::process(bool beSilentIfUpToDate)
                     }
                 } else {
                     // height ok, but best block hash mismatch.. reorg
-                    Warning() << "We have bestBlock " << tipHash.toHex() << ", but bitcoind reports bestBlock " << task->info.bestBlockhash.toHex() << "."
-                              << " Possible reorg, will rewind back 1 block and try again ...";
-                    process_DoUndoAndRetry(); // attempt to undo 1 block and try again.
+                    process_SuspectReorg(QString("We have bestBlock %1, but bitcoind reports bestBlock %2. Possible reorg.")
+                                         .arg(QString(tipHash.toHex()), QString(task->info.bestBlockhash.toHex())));
                     return;
                 }
             } else if (tip > sm->ht) {
-                Warning() << "We have height " << tip << ", but bitcoind reports height " << sm->ht << "."
-                          << " Possible reorg, will rewind back 1 block and try again ...";
-                process_DoUndoAndRetry(); // attempt to undo 1 block and try again.
+                process_SuspectReorg(QString("We have height %1, but bitcoind reports height %2. Possible reorg,"
+                                             " or bitcoind is behind.").arg(tip).arg(sm->ht));
                 return;
             } else {
                 if (checkRpaIndexNeedsSync(tip)) {
@@ -1337,6 +1410,24 @@ void Controller::process(bool beSilentIfUpToDate)
             DebugM("bitcoind is in IBD, continuing to fetch blocks ...");
             AGAIN();
         }
+    } else if (sm->state == State::FindingFork) {
+        // Only reached on a spurious process() call while FindForkTask runs (it calls us back when done).
+        if (Util::getTimeSecs() - sm->startedTs > sm->simpleTaskTookTooLongSecs) {
+            Warning() << "FindFork task took longer than " << sm->simpleTaskTookTooLongSecs << " seconds. Trying again ...";
+            genericTaskErrored();
+        } else { DebugM("Spurious Controller::process() call while finding the fork point, ignoring"); }
+    } else if (sm->state == State::Rewinding) {
+        process_RewindStep();
+    } else if (sm->state == State::BitcoinDBehind || sm->state == State::ReorgTooDeep) {
+        // Nothing is rewound; the database stays as is and keeps being served. Poll again later.
+        const bool tooDeep = sm->state == State::ReorgTooDeep;
+        {
+            std::lock_guard g(smLock);
+            sm.reset();
+        }
+        enablePollTimer = true;
+        if (tooDeep) polltimeout = std::max(polltimeMS, 10'000); // the check costs a few RPCs; no need to spin
+        emit synchFailure();
     } else if (sm->state == State::Failure) {
         // We will try again later via the pollTimer
         Error() << "Failed to synch blocks and/or mempool";
@@ -1347,6 +1438,10 @@ void Controller::process(bool beSilentIfUpToDate)
         enablePollTimer = true;
         emit synchFailure();
     } else if (sm->state == State::End) {
+        if (lastReorgWait != ReorgWait::None) {
+            Log() << "bitcoind's chain matches ours again, synching normally";
+            lastReorgWait = ReorgWait::None;
+        }
         if (!sm->mostRecentZmqHashBlockNotif.isEmpty()) {
             if (sm->mostRecentZmqHashBlockNotif != storage->latestTip().second) {
                 // While we were synching -- a zmq notification happened -- and it told us about a block header that is
@@ -1642,8 +1737,7 @@ bool Controller::process_VerifyAndAddBlock(PreProcessedBlockPtr ppb)
 
     } catch (const HeaderVerificationFailure & e) {
         DebugM("addBlock exception: ", e.what());
-        Log() << "Possible reorg detected at height " << ppb->height << ", rewinding 1 block and trying again ...";
-        process_DoUndoAndRetry();
+        process_SuspectReorg(QString("Block %1 from bitcoind does not connect to our chain. Possible reorg.").arg(ppb->height));
         return false;
     } catch (const std::exception & e) {
         // TODO: see about more graceful error and not a fatal exit. (although if we do get an error here it's pretty non-recoverable!)
@@ -1656,17 +1750,101 @@ bool Controller::process_VerifyAndAddBlock(PreProcessedBlockPtr ppb)
     return true;
 }
 
-void Controller::process_DoUndoAndRetry()
+void Controller::process_SuspectReorg(const QString &why)
 {
     assert(sm);
+    const int tip = storage->latestTip().first;
+    if (tip < 0 || sm->ht < 0) [[unlikely]] { // paranoia
+        genericTaskErrored();
+        return;
+    }
+    // Before touching the database, find out where the chains actually split. Previously we rewound one block at a
+    // time until they matched, which (a) rewound needlessly when bitcoind was merely behind us on the same chain, and
+    // (b) on a reorg deeper than our undo info, rewound as far as it could and then died, leaving a database that had
+    // to be resynched from scratch.
+    const auto earliestUndo = storage->earliestUndoHeight();
+    const int lowest = earliestUndo ? std::max(0, int(*earliestUndo) - 1) : tip; // deepest height we can rewind to
+    const int top = std::min(tip, sm->ht);
+    // While re-checking an ongoing wait (polled every few seconds), don't repeat this line; process_OnForkFound will
+    // log the outcome (rate-limited).
+    if (lastReorgWait == ReorgWait::None)
+        Warning() << why << " Checking where our chain and bitcoind's split (we can rewind down to height " << lowest << ") ...";
+    else
+        DebugM(why, " Checking where our chain and bitcoind's split ...");
+    auto task = newTask<FindForkTask>(true, this, std::shared_ptr<const Storage>(storage), top, lowest);
+    task->threadObjectDebugLifecycle = Trace::isEnabled();
+    sm->state = StateMachine::State::FindingFork;
+    sm->startedTs = Util::getTimeSecs();
+    connect(task, &CtlTask::success, this, [this, task, lowest]{
+        if (!sm || isTaskDeleted(task) || sm->state != StateMachine::State::FindingFork) [[unlikely]]
+            return; // stale
+        process_OnForkFound(task->forkHeight, lowest);
+    });
+}
+
+void Controller::process_OnForkFound(const int forkHeight, const int lowest)
+{
+    assert(sm);
+    const int tip = storage->latestTip().first, daemonHt = sm->ht;
+    if (forkHeight < 0) {
+        // Too deep: we cannot reach the fork point with the undo info we have. Leave the database alone.
+        if (shouldLogReorgWait(ReorgWait::TooDeep)) {
+            Error() << "Reorg too deep: bitcoind's chain (height " << daemonHt << ") does not match ours (height " << tip
+                    << ") at any height down to " << lowest << ", the deepest we can rewind (max_reorg = "
+                    << storage->configuredUndoDepth() << "). NOT rewinding: the database is left untouched and is still"
+                    << " served, and we keep checking. If bitcoind returns to our chain, synching resumes by itself."
+                    << " If bitcoind's chain is the right one, stop " APPNAME ", delete the datadir and resynch"
+                    << " (and consider a higher max_reorg).";
+        }
+        sm->state = StateMachine::State::ReorgTooDeep;
+    } else if (forkHeight >= tip) {
+        // bitcoind agrees with our tip, so there is nothing to rewind (most likely a race with a new block). Retry.
+        DebugM("bitcoind's chain matches ours at our tip (height ", tip, "), nothing to rewind; retrying");
+        lastReorgWait = ReorgWait::None;
+        sm->state = StateMachine::State::Failure;
+    } else if (forkHeight == daemonHt) {
+        // bitcoind's tip is a block we have: it is behind us on the same chain, not on a different one.
+        if (shouldLogReorgWait(ReorgWait::BitcoinDBehind)) {
+            Warning() << "bitcoind reports height " << daemonHt << ", below ours (" << tip << "), but its tip is a block"
+                      << " we already have: it is behind on the same chain. Not rewinding; waiting for it to catch up ...";
+        }
+        sm->state = StateMachine::State::BitcoinDBehind;
+    } else {
+        // A real reorg, within reach of our undo info.
+        lastReorgWait = ReorgWait::None;
+        Warning() << "Reorg: our chain and bitcoind's split after height " << forkHeight << "; rewinding "
+                  << (tip - forkHeight) << " " << Util::Pluralize("block", tip - forkHeight) << " ...";
+        sm->rewindTarget = forkHeight;
+        sm->state = StateMachine::State::Rewinding;
+    }
+    AGAIN();
+}
+
+bool Controller::shouldLogReorgWait(const ReorgWait w)
+{
+    const double now = Util::getTimeSecs();
+    if (w == lastReorgWait && now - lastReorgLogTs < kReorgLogIntervalSecs)
+        return false;
+    lastReorgWait = w;
+    lastReorgLogTs = now;
+    return true;
+}
+
+void Controller::process_RewindStep()
+{
+    assert(sm);
+    const int tip = storage->latestTip().first;
+    if (tip <= sm->rewindTarget) {
+        Log() << "Rewound to height " << tip << ", resuming synch ...";
+        sm->state = StateMachine::State::Retry; // re-reads chain info and downloads bitcoind's chain from here
+        AGAIN();
+        return;
+    }
     try {
         storage->undoLatestBlock(masterNotifySubsFlag);
-        // . <-- If we get here, rollback was successful.
-        // We flag the state to retry, which retries the full download right away
-        // (Note: this may eventually lead us to roll back again and again until we reorg to the sufficient depth).
-        sm->state = StateMachine::State::Retry;
-        AGAIN(); // schedule us again to do cleanup
+        AGAIN(); // one block per step, keeping the event loop responsive
     } catch (const std::exception & e) {
+        // Should not happen: we checked that we hold undo info down to the fork point before starting.
         Fatal() << "Failed to rewind: " << e.what() << inconsistentStateSorry;
         sm->state = StateMachine::State::Failure;
         // upon return to event loop, will shut down
